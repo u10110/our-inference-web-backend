@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, date, timezone
-from sqlalchemy import create_engine, Column, String, DateTime, Integer, Date, ForeignKey, Boolean, Text, func
+from sqlalchemy import create_engine, Column, String, DateTime, Integer, Date, ForeignKey, Boolean, Text, func, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from sqlalchemy.pool import QueuePool
@@ -19,7 +19,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ─── Config ─────────────────────────────────────────────────────
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://hy3:hy3_password@db:5432/hy3db")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://hy3:***@db:5432/hy3db")
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 VLLM_URL = os.getenv("VLLM_URL", "http://vllm:8000/v1/chat/completions")
 DEFAULT_API_URL = os.getenv("DEFAULT_API_URL", os.getenv("VLLM_URL", "http://vllm:8000"))
@@ -77,6 +77,7 @@ class ApiKey(Base):
     token_count = Column(Integer, default=0)
     
     user = relationship("User", back_populates="api_keys")
+    allowed_models = relationship("ApiKeyModelLink", back_populates="api_key", cascade="all, delete-orphan")
 
 class UserStats(Base):
     __tablename__ = "user_stats"
@@ -90,6 +91,37 @@ class UserStats(Base):
     daily_reset_at = Column(Date, default=date.today)
     
     user = relationship("User", back_populates="stats")
+
+class LlmConfig(Base):
+    """Конфигурация доступных LLM-моделей."""
+    __tablename__ = "llm_configs"
+    id = Column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    model_id = Column(String(100), unique=True, nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    endpoint = Column(String(500), nullable=False)
+    context_window = Column(Integer, default=8192)
+    max_tokens = Column(Integer, default=4096)
+    quantization = Column(String(50), nullable=True)
+    is_active = Column(Boolean, default=True)
+    capabilities = Column(String(200), default="chat,code")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    
+    api_key_links = relationship("ApiKeyModelLink", back_populates="llm_config", cascade="all, delete-orphan")
+
+class ApiKeyModelLink(Base):
+    """Разрешённые модели для API-ключа (whitelist)."""
+    __tablename__ = "api_key_model_links"
+    id = Column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    api_key_id = Column(PGUUID(as_uuid=True), ForeignKey("api_keys.id", ondelete="CASCADE"), nullable=False, index=True)
+    llm_config_id = Column(PGUUID(as_uuid=True), ForeignKey("llm_configs.id", ondelete="CASCADE"), nullable=False, index=True)
+    
+    api_key = relationship("ApiKey", back_populates="allowed_models")
+    llm_config = relationship("LlmConfig", back_populates="api_key_links")
+    
+    __table_args__ = (
+        UniqueConstraint("api_key_id", "llm_config_id", name="uq_key_model"),
+    )
 
 # ─── DB Dependency ──────────────────────────────────────────────
 def get_db() -> Session:
@@ -110,6 +142,7 @@ class UserLogin(BaseModel):
 
 class ApiKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    allowed_model_ids: Optional[List[str]] = None
 
 class UserOut(BaseModel):
     id: str
@@ -128,6 +161,7 @@ class ApiKeyOut(BaseModel):
     created_at: Optional[datetime]
     last_used_at: Optional[datetime]
     request_count: int
+    allowed_model_ids: List[str] = []
     
     class Config:
         from_attributes = True
@@ -179,6 +213,28 @@ class HealthOut(BaseModel):
     redis: str
     vllm: str
 
+class LlmConfigOut(BaseModel):
+    id: str
+    model_id: str
+    name: str
+    context_window: int
+    max_tokens: int
+    quantization: Optional[str]
+    is_active: bool
+    capabilities: List[str]
+    
+    class Config:
+        from_attributes = True
+
+class LlmConfigCreate(BaseModel):
+    model_id: str = Field(..., min_length=1, max_length=100)
+    name: str = Field(..., min_length=1, max_length=200)
+    endpoint: str = Field(..., min_length=1, max_length=500)
+    context_window: int = Field(default=8192, ge=1024)
+    max_tokens: int = Field(default=4096, ge=1)
+    quantization: Optional[str] = None
+    capabilities: Optional[str] = "chat,code"
+
 # ─── Auth helpers ───────────────────────────────────────────────
 def hash_password(password: str) -> str:
     return pwd_context.hash(password)
@@ -200,17 +256,14 @@ def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)
     if not credentials:
         raise HTTPException(status_code=401, detail="API key required")
     key = credentials.credentials
-    # Support Bearer prefix for OpenAI compat
     if key.startswith("Bearer "):
         key = key[7:]
     key_hash = hash_api_key(key)
     api_key = db.query(ApiKey).filter(ApiKey.key_hash == key_hash, ApiKey.is_active == True).first()
     if not api_key:
         raise HTTPException(status_code=401, detail="Invalid API key")
-    # Update usage
     api_key.last_used_at = datetime.now(timezone.utc)
     api_key.request_count += 1
-    # User stats
     stats = db.query(UserStats).filter(UserStats.user_id == api_key.user_id).first()
     if stats:
         if stats.daily_reset_at != date.today():
@@ -230,6 +283,43 @@ def get_user_from_api_key(credentials: HTTPAuthorizationCredentials = Depends(se
         raise HTTPException(status_code=404, detail="User not found")
     return user
 
+# ─── Model helpers ──────────────────────────────────────────────
+def get_allowed_models(api_key: ApiKey, db: Session) -> List[LlmConfig]:
+    """Получить список разрешённых моделей для API-ключа.
+    Если нет явного whitelist — разрешаются все активные модели."""
+    links = db.query(ApiKeyModelLink).filter(ApiKeyModelLink.api_key_id == api_key.id).all()
+    if not links:
+        return db.query(LlmConfig).filter(LlmConfig.is_active == True).all()
+    config_ids = [link.llm_config_id for link in links]
+    return db.query(LlmConfig).filter(LlmConfig.id.in_(config_ids), LlmConfig.is_active == True).all()
+
+def is_model_allowed(api_key: ApiKey, model_id: str, db: Session) -> bool:
+    """Проверить, разрешена ли модель для ключа."""
+    llm_config = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+    if not llm_config or not llm_config.is_active:
+        return False
+    links = db.query(ApiKeyModelLink).filter(ApiKeyModelLink.api_key_id == api_key.id).all()
+    if not links:
+        return True  # no whitelist = all allowed
+    allowed_ids = [link.llm_config_id for link in links]
+    return llm_config.id in allowed_ids
+
+def get_model_endpoint(model_id: str, db: Session) -> Optional[str]:
+    """Получить endpoint для модели."""
+    llm_config = db.query(LlmConfig).filter(LlmConfig.model_id == model_id, LlmConfig.is_active == True).first()
+    return llm_config.endpoint if llm_config else None
+
+def api_key_has_model(key_id: str, model_id: str, db: Session) -> bool:
+    """Проверить связь API-ключа и модели (для POST/DELETE)."""
+    llm_config = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+    if not llm_config:
+        return False
+    link = db.query(ApiKeyModelLink).filter(
+        ApiKeyModelLink.api_key_id == uuid.UUID(key_id),
+        ApiKeyModelLink.llm_config_id == llm_config.id
+    ).first()
+    return link is not None
+
 # ─── Rate limiting ─────────────────────────────────────────────
 async def check_rate_limit(api_key: ApiKey, db: Session):
     plan_limits = {
@@ -245,7 +335,7 @@ async def check_rate_limit(api_key: ApiKey, db: Session):
         raise HTTPException(status_code=429, detail="Daily request limit exceeded")
 
 # ─── App ────────────────────────────────────────────────────────
-app = FastAPI(title="Hy3 Inference API", version="0.3.0")
+app = FastAPI(title="Hy3 Inference API", version="0.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -276,7 +366,6 @@ def register(user_data: UserRegister, db: Session = Depends(get_db)):
     db.add(user)
     db.flush()
     
-    # Create default API key
     key_full = generate_api_key()
     api_key = ApiKey(
         id=uuid.uuid4(),
@@ -287,7 +376,6 @@ def register(user_data: UserRegister, db: Session = Depends(get_db)):
     )
     db.add(api_key)
     
-    # Create stats
     stats = UserStats(user_id=user.id)
     db.add(stats)
     db.commit()
@@ -309,7 +397,6 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
     if not user or not verify_password(user_data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    # Generate a fresh API key on login for convenience
     key_full = generate_api_key()
     api_key = ApiKey(
         id=uuid.uuid4(),
@@ -366,8 +453,10 @@ def get_stats(user: User = Depends(get_user_from_api_key), db: Session = Depends
 @app.get("/api/keys")
 def list_keys(user: User = Depends(get_user_from_api_key), db: Session = Depends(get_db)):
     keys = db.query(ApiKey).filter(ApiKey.user_id == user.id).order_by(ApiKey.created_at.desc()).all()
-    return {"keys": [
-        ApiKeyOut(
+    result = []
+    for k in keys:
+        allowed = get_allowed_models(k, db)
+        result.append(ApiKeyOut(
             id=str(k.id),
             name=k.name,
             key_prefix=k.key_prefix,
@@ -375,8 +464,9 @@ def list_keys(user: User = Depends(get_user_from_api_key), db: Session = Depends
             created_at=k.created_at,
             last_used_at=k.last_used_at,
             request_count=k.request_count,
-        ) for k in keys
-    ]}
+            allowed_model_ids=[m.model_id for m in allowed],
+        ))
+    return {"keys": result}
 
 @app.post("/api/keys")
 def create_key(data: ApiKeyCreate, user: User = Depends(get_user_from_api_key), db: Session = Depends(get_db)):
@@ -392,6 +482,20 @@ def create_key(data: ApiKeyCreate, user: User = Depends(get_user_from_api_key), 
     db.commit()
     db.refresh(api_key)
     
+    # Привязать модели если указаны
+    if data.allowed_model_ids:
+        for model_id in data.allowed_model_ids:
+            llm = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+            if llm:
+                link = ApiKeyModelLink(
+                    id=uuid.uuid4(),
+                    api_key_id=api_key.id,
+                    llm_config_id=llm.id,
+                )
+                db.add(link)
+        db.commit()
+    
+    allowed = get_allowed_models(api_key, db)
     return {
         "api_key": key_full,
         "api_key_info": ApiKeyOut(
@@ -402,8 +506,54 @@ def create_key(data: ApiKeyCreate, user: User = Depends(get_user_from_api_key), 
             created_at=api_key.created_at,
             last_used_at=None,
             request_count=0,
+            allowed_model_ids=[m.model_id for m in allowed],
         )
     }
+
+@app.post("/api/keys/{key_id}/models")
+def add_model_to_key(key_id: str, model_id: str, user: User = Depends(get_user_from_api_key), db: Session = Depends(get_db)):
+    api_key = db.query(ApiKey).filter(ApiKey.id == uuid.UUID(key_id), ApiKey.user_id == user.id).first()
+    if not api_key:
+        raise HTTPException(status_code=404, detail="Key not found")
+    
+    llm = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+    if not llm:
+        raise HTTPException(status_code=404, detail="Model not found")
+    
+    existing = db.query(ApiKeyModelLink).filter(
+        ApiKeyModelLink.api_key_id == api_key.id,
+        ApiKeyModelLink.llm_config_id == llm.id
+    ).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Model already linked")
+    
+    link = ApiKeyModelLink(
+        id=uuid.uuid4(),
+        api_key_id=api_key.id,
+        llm_config_id=llm.id,
+    )
+    db.add(link)
+    db.commit()
+    return {"message": f"Model {model_id} added to key"}
+
+@app.delete("/api/keys/{key_id}/models/{model_id}")
+def remove_model_from_key(key_id: str, model_id: str, user: User = Depends(get_user_from_api_key), db: Session = Depends(get_db)):
+    api_key = db.query(ApiKey).filter(ApiKey.id == uuid.UUID(key_id), ApiKey.user_id == user.id).first()
+    if not api_key:
+        raise HTTPException(status_code=404, detail="Key not found")
+    
+    llm = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+    if not llm:
+        raise HTTPException(status_code=404, detail="Model not found")
+    
+    link = db.query(ApiKeyModelLink).filter(
+        ApiKeyModelLink.api_key_id == api_key.id,
+        ApiKeyModelLink.llm_config_id == llm.id
+    ).first()
+    if link:
+        db.delete(link)
+        db.commit()
+    return {"message": f"Model {model_id} removed from key"}
 
 @app.delete("/api/keys/{key_id}")
 def revoke_key(key_id: str, user: User = Depends(get_user_from_api_key), db: Session = Depends(get_db)):
@@ -420,19 +570,80 @@ def revoke_key(key_id: str, user: User = Depends(get_user_from_api_key), db: Ses
     db.commit()
     return {"message": "Key revoked"}
 
-# ─── Model Routes ───────────────────────────────────────────────
+# ─── Admin: LLM Config Routes ───────────────────────────────────
+@app.post("/api/admin/models")
+def create_llm_config(config: LlmConfigCreate, db: Session = Depends(get_db)):
+    existing = db.query(LlmConfig).filter(LlmConfig.model_id == config.model_id).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Model with this ID already exists")
+    
+    llm = LlmConfig(
+        id=uuid.uuid4(),
+        model_id=config.model_id,
+        name=config.name,
+        endpoint=config.endpoint,
+        context_window=config.context_window,
+        max_tokens=config.max_tokens,
+        quantization=config.quantization,
+        capabilities=config.capabilities or "chat,code",
+    )
+    db.add(llm)
+    db.commit()
+    db.refresh(llm)
+    return {
+        "model": LlmConfigOut(
+            id=str(llm.id),
+            model_id=llm.model_id,
+            name=llm.name,
+            context_window=llm.context_window,
+            max_tokens=llm.max_tokens,
+            quantization=llm.quantization,
+            is_active=llm.is_active,
+            capabilities=(llm.capabilities or "chat,code").split(","),
+        )
+    }
+
+@app.get("/api/admin/models")
+def list_llm_configs(db: Session = Depends(get_db)):
+    configs = db.query(LlmConfig).filter(LlmConfig.is_active == True).all()
+    return {"models": [
+        LlmConfigOut(
+            id=str(c.id),
+            model_id=c.model_id,
+            name=c.name,
+            context_window=c.context_window,
+            max_tokens=c.max_tokens,
+            quantization=c.quantization,
+            is_active=c.is_active,
+            capabilities=(c.capabilities or "chat,code").split(","),
+        ) for c in configs
+    ]}
+
+@app.delete("/api/admin/models/{model_id}")
+def deactivate_llm_config(model_id: str, db: Session = Depends(get_db)):
+    llm = db.query(LlmConfig).filter(LlmConfig.model_id == model_id).first()
+    if not llm:
+        raise HTTPException(status_code=404, detail="Model not found")
+    llm.is_active = False
+    db.commit()
+    return {"message": f"Model {model_id} deactivated"}
+
+# ─── Model Routes (OpenAI-compatible) ───────────────────────────
 @app.get("/v1/models")
-def list_models():
+def list_models(credentials: HTTPAuthorizationCredentials = Depends(security), db: Session = Depends(get_db)):
+    api_key = verify_api_key(credentials, db)
+    allowed_models = get_allowed_models(api_key, db)
+    
     return {
         "object": "list",
         "data": [
             {
-                "id": "qwen3-coder-30b",
+                "id": m.model_id,
                 "object": "model",
                 "owned_by": "hy3-inference",
-                "context_window": 128000,
-                "capabilities": ["chat", "code"],
-            }
+                "context_window": m.context_window,
+                "capabilities": (m.capabilities or "chat,code").split(","),
+            } for m in allowed_models
         ]
     }
 
@@ -440,33 +651,39 @@ def list_models():
 @app.post("/v1/chat/completions")
 async def chat_completions(
     request: ChatRequest,
-    api_key: ApiKey = Depends(verify_api_key),
+    credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db),
 ):
+    api_key = verify_api_key(credentials, db)
     await check_rate_limit(api_key, db)
     
-    # Forward to vLLM / local LLM
-    user = db.query(User).filter(User.id == api_key.user_id).first()
+    # Проверка разрешённости модели
+    if not is_model_allowed(api_key, request.model, db):
+        raise HTTPException(status_code=403, detail=f"Model '{request.model}' is not allowed for this API key")
+    
+    # Получить endpoint для модели
+    model_endpoint = get_model_endpoint(request.model, db)
+    if not model_endpoint:
+        model_endpoint = VLLM_URL  # fallback
     
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             payload = {
-                "model": request.model if request.model else "qwen3-coder-30b",
+                "model": request.model,
                 "messages": [{"role": msg.role, "content": msg.content} for msg in request.messages],
                 "max_tokens": request.max_tokens,
                 "temperature": request.temperature,
                 "top_p": request.top_p,
                 "stream": False,
             }
-            response = await client.post(VLLM_URL, json=payload)
+            response = await client.post(model_endpoint, json=payload)
             
             if response.status_code != 200:
-                logger.error(f"vLLM error: {response.status_code} - {response.text}")
+                logger.error(f"LLM error: {response.status_code} - {response.text}")
                 raise HTTPException(status_code=502, detail=f"Inference server error: {response.status_code}")
             
             result = response.json()
             
-            # Track token usage
             usage = result.get("usage", {})
             tokens_used = usage.get("total_tokens", 0)
             
@@ -480,8 +697,7 @@ async def chat_completions(
             return result
             
     except httpx.ConnectError:
-        logger.error(f"Cannot connect to VLLM at {VLLM_URL}")
-        # Fallback: return mock if VLLM unavailable
+        logger.error(f"Cannot connect to LLM at {model_endpoint}")
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
@@ -492,7 +708,7 @@ async def chat_completions(
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": "⚠️ vLLM не подключён. Сообщение: " + request.messages[-1].content[:200] if request.messages else "",
+                        "content": f"⚠️ LLM сервер для модели '{request.model}' не подключён. Проверьте endpoint.",
                     },
                     "finish_reason": "stop",
                 }
@@ -527,4 +743,4 @@ def health(db: Session = Depends(get_db)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
