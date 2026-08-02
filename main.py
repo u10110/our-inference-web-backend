@@ -18,6 +18,7 @@ import json
 import logging
 import hashlib
 import mimetypes
+import billing  # Robokassa-интеграция (Ч.2 Биллинг)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -87,6 +88,7 @@ class User(Base):
     stats = relationship("UserStats", back_populates="user", uselist=False, cascade="all, delete-orphan")
     subscription = relationship("Subscription", back_populates="user", uselist=False, cascade="all, delete-orphan")
     files = relationship("FileRecord", back_populates="user", cascade="all, delete-orphan")
+    payments = relationship("Payment", back_populates="user", cascade="all, delete-orphan")
 
 class Subscription(Base):
     """Подписка пользователя на LLM на период."""
@@ -185,6 +187,27 @@ class FileRecord(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     user = relationship("User", back_populates="files")
+
+class Payment(Base):
+    """Транзакция биллинга (Robokassa). Ч.2 Биллинг.
+
+    Один платёж = одна попытка оплаты подписки. InvId — номер заказа в Robokassa.
+    op_key (OpKey) сохраняется зашифрованно для рекуррентных списаний.
+    """
+    __tablename__ = "payments"
+    id = Column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    inv_id = Column(String(32), nullable=False, unique=True, index=True)  # Robokassa InvId
+    plan = Column(String(32), nullable=False)          # tariff: starter/pro/enterprise
+    out_sum = Column(String(32), nullable=False)        # сумма в руб.
+    currency = Column(String(8), default="RUB")
+    status = Column(String(16), default="pending")      # pending|paid|failed
+    op_key = Column(Text, nullable=True)                # OpKey (encrypted) для рекуррента
+    robokassa_extra = Column(JSON, nullable=True)       # прочие поля уведомления
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    paid_at = Column(DateTime(timezone=True), nullable=True)
+
+    user = relationship("User", back_populates="payments")
 
 # ─── DB Dependency (ленивая инициализация схемы) ───────────────
 _db_initialized = False
@@ -652,6 +675,81 @@ def activate_subscription(
         budget_used_tokens=sub.budget_used_tokens,
         is_active=True,
     )}
+
+# ─── Billing Routes (Ч.2 Биллинг · Robokassa) ───────────────────
+@app.post("/billing/subscribe")
+def billing_subscribe(
+    data: SubscriptionActivate,  # переиспользуем: {plan, days}
+    user: User = Depends(get_user_from_api_key),
+    db: Session = Depends(get_db),
+):
+    """Создать платёж и вернуть редирект-ссылку на Robokassa.
+
+    SKELETON: сумма берётся из billing.PLAN_PRICE_RUB; подпись ставит billing.
+    """
+    plan = data.plan
+    out_sum = str(billing.price_for_plan(plan))
+    inv_id = billing.new_inv_id()
+    payment = Payment(user_id=user.id, inv_id=inv_id, plan=plan, out_sum=out_sum)
+    db.add(payment)
+    db.commit()
+    url = billing.build_payment_url(
+        inv_id=inv_id, out_sum=out_sum,
+        description=f"Подписка {plan}", user_email=user.email,
+    )
+    return {"inv_id": inv_id, "payment_url": url, "out_sum": out_sum}
+
+
+@app.post("/billing/result")
+async def billing_result(request: Request, db: Session = Depends(get_db)):
+    """Result URL — серверное уведомление от Robokassa (POST).
+
+    Проверяем подпись (Пароль #2), активируем подписку, сохраняем OpKey,
+    возвращаем то, что ждёт Robokassa: OK{InvId} (иначе будут повторы).
+    """
+    form = await request.form()
+    params = {k: (v if isinstance(v, str) else v) for k, v in form.items()}
+    if not billing.verify_result(params):
+        # Подпись не совпала — отказ, Robokassa продолжит слать.
+        raise HTTPException(status_code=400, detail="bad signature")
+    inv_id = str(params.get("InvId", ""))
+    payment = db.query(Payment).filter(Payment.inv_id == inv_id).first()
+    if not payment:
+        raise HTTPException(status_code=404, detail="unknown inv_id")
+    if payment.status == "paid":
+        return f"OK{inv_id}"  # идемпотентность: уже обработали
+    # Активируем подписку пользователя
+    sub = get_subscription(payment.user_id, db)
+    now = datetime.now(timezone.utc)
+    if not sub:
+        sub = Subscription(user_id=payment.user_id)
+        db.add(sub)
+    sub.plan = payment.plan
+    sub.status = "active"
+    sub.period_start = now
+    sub.period_end = billing.next_period_end(payment.plan)
+    db.query(User).filter(User.id == payment.user_id).update({"plan": payment.plan})
+    payment.status = "paid"
+    payment.paid_at = now
+    # OpKey (токен карты) — для рекуррентных списаний; хранить зашифрованно!
+    op_key = params.get("OpKey") or params.get("Token")
+    if op_key:
+        payment.op_key = op_key  # TODO: шифровать (Fernet) перед сохранением
+    payment.robokassa_extra = dict(params)
+    db.commit()
+    return f"OK{inv_id}"
+
+
+@app.get("/billing/success")
+def billing_success(user: User = Depends(get_user_from_api_key)):
+    """Страница редиректа после успешной оплаты (ей нужен фронт)."""
+    return {"status": "success", "message": "Оплата прошла. Подписка активирована."}
+
+
+@app.get("/billing/fail")
+def billing_fail(user: User = Depends(get_user_from_api_key)):
+    """Страница редиректа при отказе/отмене оплаты."""
+    return {"status": "fail", "message": "Оплата не завершена."}
 
 # ─── API Key Routes ─────────────────────────────────────────────
 @app.get("/api/keys")
